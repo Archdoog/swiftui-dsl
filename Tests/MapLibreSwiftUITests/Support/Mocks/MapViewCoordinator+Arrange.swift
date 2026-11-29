@@ -5,15 +5,15 @@ import SwiftUI
 @MainActor
 extension MapViewCoordinator where T == MLNMapViewController {
     static func arrange(
-        runner: any CameraUpdateGating,
+        cameraCoordinator: any CameraCoordinating,
         camera: Binding<MapViewCamera> = .constant(.default())
     ) -> MapViewCoordinator<MLNMapViewController> {
         MapViewCoordinator(
-            parent: MapView(styleURL: URL(fileURLWithPath: "/map-style.json"), camera: camera),
+            parent: .arrange(camera: camera),
             onGesture: { _, _ in },
             onViewProxyChanged: { _ in },
             proxyUpdateMode: .onFinish,
-            cameraUpdates: runner
+            cameraCoordinator: cameraCoordinator
         )
     }
 }

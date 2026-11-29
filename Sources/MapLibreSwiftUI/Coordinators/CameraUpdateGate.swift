@@ -7,24 +7,30 @@
     @Mockable
 #endif
 protocol CameraUpdateGating: AnyObject {
-    /// Whether an update is queued or has started and awaits completion.
-    @MainActor var isRunning: Bool { get }
+    /// Whether an update is queued or awaits map idle.
+    @MainActor var isClosed: Bool { get }
 
-    /// Replaces the current update and schedules its replacement on the main actor.
+    /// Schedules a camera update on the main actor.
     ///
-    /// The gate becomes busy immediately and stays busy after the closure returns.
-    /// Call `finish()` when the map becomes idle, or `cancel()` to release the gate.
+    /// The gate closes immediately and stays closed until `finish()` or `cancel()` opens it.
+    /// If the gate is closed, only an update with `unlock: true` can replace the pending work.
     ///
-    /// - Parameter update: The camera operation to execute unless canceled before execution.
-    @MainActor func run(_ update: @escaping @MainActor () -> Void)
+    /// - Parameters:
+    ///   - unlock: Whether this update can replace pending work.
+    ///   - update: The camera update operation.
+    @MainActor func run(
+        unlock: Bool,
+        _ update: @escaping @MainActor () -> Void
+    )
 
-    /// Releases the gate if the current update has started.
+    /// Opens the gate if the current update has started.
     ///
-    /// An idle event before execution leaves the queued update pending.
+    /// If the task has not started, this call leaves the gate closed and the camera operation will still execute.
     @MainActor func finish()
 
-    /// Releases the gate and prevents a queued update from executing.
+    /// Opens the gate and releases its pending task.
     ///
+    /// If the task has not started, cancellation prevents the camera operation.
     /// Does not stop a camera animation that has already started.
     @MainActor func cancel()
 }
@@ -32,15 +38,22 @@ protocol CameraUpdateGating: AnyObject {
 /// Holds the camera feedback gate across deferred execution and the wait for map idle.
 @MainActor
 final class CameraUpdateGate: CameraUpdateGating {
-    /// The pending task, or `nil` when the gate is idle.
+    /// The pending task, or `nil` when the gate is open.
     private(set) var task: Task<Void, Never>?
     private var continuation: CheckedContinuation<Void, Never>?
 
-    var isRunning: Bool {
+    var isClosed: Bool {
         task != nil
     }
 
-    func run(_ update: @escaping @MainActor () -> Void) {
+    func run(
+        unlock: Bool,
+        _ update: @escaping @MainActor () -> Void
+    ) {
+        guard unlock || !isClosed else {
+            return
+        }
+
         cancel()
         task = Task {
             await withCheckedContinuation { continuation in
@@ -55,17 +68,16 @@ final class CameraUpdateGate: CameraUpdateGating {
     }
 
     func finish() {
-        guard let continuation else { return }
-        self.continuation = nil
+        guard continuation != nil else { return }
+        continuation?.resume()
+        continuation = nil
         task = nil
-        continuation.resume()
     }
 
     func cancel() {
         task?.cancel()
         task = nil
-        let continuation = continuation
-        self.continuation = nil
         continuation?.resume()
+        continuation = nil
     }
 }
