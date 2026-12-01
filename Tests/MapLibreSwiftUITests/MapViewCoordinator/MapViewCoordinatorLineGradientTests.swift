@@ -285,7 +285,7 @@ struct MapViewCoordinatorLineGradientTests {
         coordinator.onStyleLoaded = { _ in loaded.continuation.yield(()) }
         let map = MLNMapView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), styleURL: styleURL)
         defer {
-            coordinator.cancelCameraUpdate()
+            coordinator.mapWasRemoved()
             map.delegate = nil
         }
         coordinator.mapView = map

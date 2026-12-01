@@ -25,6 +25,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
 
     @Binding var camera: MapViewCamera
     @Environment(\.mapUserAnnotationStyle) var annotationStyle
+    @Environment(\.mapUserLocationVisibility) var userLocationVisibility
     @Environment(\.mapControls) var controls
     @Environment(\.mapContentInset) var mapContentInset
     @Environment(\.mapClusterLayers) var clusteredLayers
@@ -35,6 +36,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
     @Environment(\.onMapIdle) var onMapIdle
     @Environment(\.onMapDidFinishRendering) var onMapDidFinishRendering
     @Environment(\.onMapTileError) var onMapTileError
+    @Environment(\.onMapTileEvent) var onMapTileEvent
     @Environment(\.mapProxyUpdateMode) var proxyUpdateMode
     @Environment(\.onMapProxyUpdated) var onViewProxyChanged
     @Environment(\.onMapGestures) var gestureManager
@@ -88,6 +90,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
         controller.mapView.locationManager = locationManager
         controller.mapView.locationManager = controller.mapView.locationManager
         context.coordinator.isUsingDefaultLocationManager = locationManager == nil
+        context.coordinator.updateUserLocationVisibility(userLocationVisibility, on: controller.mapView)
 
         switch styleSource {
         case let .url(styleURL):
@@ -115,6 +118,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
         context.coordinator.onMapIdle = onMapIdle
         context.coordinator.onMapDidFinishRendering = onMapDidFinishRendering
         context.coordinator.onMapTileError = onMapTileError
+        context.coordinator.onMapTileEvent = onMapTileEvent
         return controller
     }
 
@@ -149,6 +153,8 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
             startUpdatesOfSwappedLocationManager(uiViewController.mapView)
         }
 
+        context.coordinator.updateUserLocationVisibility(userLocationVisibility, on: uiViewController.mapView)
+
         context.coordinator.updateStyleSource(styleSource, mapView: uiViewController.mapView)
         context.coordinator.updateLayers(mapView: uiViewController.mapView)
         context.coordinator.restoreGestures(
@@ -158,6 +164,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
         context.coordinator.onMapIdle = onMapIdle
         context.coordinator.onMapDidFinishRendering = onMapDidFinishRendering
         context.coordinator.onMapTileError = onMapTileError
+        context.coordinator.onMapTileEvent = onMapTileEvent
 
         // FIXME: This isn't exactly telling us if the *map* is loaded, and the docs for setCenter say it needs to be.
         let isStyleLoaded = uiViewController.mapView.style != nil
@@ -181,7 +188,7 @@ public struct MapView<T: MapViewHostViewController>: UIViewControllerRepresentab
     ///
     /// - Parameter coordinator: The coordinator of the removed map view.
     public static func dismantleUIViewController(_: T, coordinator: MapViewCoordinator<T>) {
-        coordinator.cancelCameraUpdate()
+        coordinator.mapWasRemoved()
     }
 
     /// Starts location and heading updates on a location manager that replaced another one.

@@ -1,411 +1,119 @@
-import CoreLocation
 import MapLibre
 import Mockable
-import XCTest
+import SwiftUI
+import Testing
 @testable import MapLibreSwiftUI
 
-final class MapViewCoordinatorCameraTests: XCTestCase {
-    var maplibreMapView: MockMLNMapViewRepresentable!
-    var mapView: MapView<MLNMapViewController>!
-    var coordinator: MapView<MLNMapViewController>.Coordinator!
+@MainActor
+struct MapViewCoordinatorCameraTests {
+    let cameraCoordinator = MockCameraCoordinating(policy: .relaxedVoid)
+    let map = MockMLNMapViewRepresentable(policy: .relaxedVoid)
+    let mapCoordinator: MapViewCoordinator<MLNMapViewController>
 
-    @MainActor
-    override func setUp() async throws {
-        maplibreMapView = MockMLNMapViewRepresentable()
-        given(maplibreMapView).frame.willReturn(.zero)
-        mapView = MapView(styleURL: URL(string: "https://maplibre.org")!)
-        coordinator = MapView.Coordinator(
-            parent: mapView,
-            onGesture: { _, _ in
-                // No action
-            },
-            onViewProxyChanged: { _ in
-                // No action
-            }, proxyUpdateMode: .onFinish
-        )
+    init() {
+        mapCoordinator = .arrange(cameraCoordinator: cameraCoordinator)
     }
 
-    @MainActor func testUnchangedCamera() async throws {
-        let coordinate = CLLocationCoordinate2D(latitude: 45.0, longitude: -127.0)
-        let camera: MapViewCamera = .center(coordinate, zoom: 10)
+    @Test("State updates forward camera and viewport settings")
+    func forwardStateUpdate() {
+        // Prepare a camera request with explicit viewport settings.
+        let camera = MapViewCamera.trackUserLocation(zoom: 14)
 
-        given(maplibreMapView)
-            .setCenter(
-                .any,
-                zoomLevel: .any,
-                direction: .any,
-                animated: .any
-            )
-            .willReturn()
+        // Forward the state update.
+        mapCoordinator.applyCameraChangeFromStateUpdate(map, camera: camera, animated: false, reframing: true)
 
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: camera, animated: false
-            )
-        }
-
-        coordinator.applyCameraChangeFromStateUpdate(
-            maplibreMapView, camera: camera, animated: false
-        )
-
-        // All of the actions only allow 1 count of set even though we've run the action twice.
-        // This verifies the comment above.
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.none))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setCenter(
-                .value(coordinate),
-                zoomLevel: .value(10),
-                direction: .value(0),
-                animated: .value(false)
-            )
-            .called(1)
-
-        // Due to the .frame == .zero workaround, min/max pitch setting is called twice, once to set the
-        // pitch, and then once to set the actual range.
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(2)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(60))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setZoomLevel(.any, animated: .any)
-            .called(0)
+        // Verify the camera coordinator receives the requested settings.
+        verify(cameraCoordinator).applyCameraChangeFromStateUpdate(
+            .any, camera: .value(camera), animated: .value(false), reframing: .value(true)
+        ).called(1)
     }
 
-    @MainActor func testCenterCameraUpdate() async throws {
-        let coordinate = CLLocationCoordinate2D(latitude: 12.3, longitude: 23.4)
-        let newCamera: MapViewCamera = .center(coordinate, zoom: 13)
+    @Test("Deferred gesture feedback writes to the current parent binding")
+    func writeCurrentBinding() throws {
+        // Prepare the original camera binding.
+        let original = BindingSpy(MapViewCamera.default())
+        let current = BindingSpy(MapViewCamera.default())
+        mapCoordinator.parent = .arrange(camera: original.binding)
 
-        given(maplibreMapView)
-            .setCenter(
-                .any,
-                zoomLevel: .any,
-                direction: .any,
-                animated: .any
-            )
-            .willReturn()
+        // Capture a camera report callback without invoking it.
+        var onChange: (@MainActor (MapViewCamera) -> Void)?
+        given(cameraCoordinator).applyCameraChangeFromMapUpdate(.any, reason: .any, onChange: .any)
+            .willProduce { _, _, callback in onChange = callback }
+        mapCoordinator.applyCameraChangeFromMapUpdate(map, reason: .gesturePan)
 
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: newCamera, animated: false
-            )
-        }
+        // Replace the parent with a different camera binding.
+        mapCoordinator.parent = .arrange(camera: current.binding)
 
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.none))
-            .setCalled(1)
+        // Invoke the captured callback with a camera report.
+        let camera = MapViewCamera.center(.init(latitude: 12, longitude: 23), zoom: 14, reason: .gesturePan)
+        let reportChange = try #require(onChange)
+        reportChange(camera)
 
-        verify(maplibreMapView)
-            .setCenter(
-                .value(coordinate),
-                zoomLevel: .value(13),
-                direction: .value(0),
-                animated: .value(false)
-            )
-            .called(1)
-
-        // Due to the .frame == .zero workaround, min/max pitch setting is called twice, once to set the
-        // pitch, and then once to set the actual range.
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(2)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(60))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setZoomLevel(.any, animated: .any)
-            .called(0)
+        // Verify only the current binding receives the report.
+        #expect(original.writes.isEmpty)
+        #expect(current.writes == [camera])
+        #expect(current.value == camera)
     }
 
-    @MainActor func testUserTrackingCameraUpdate() async throws {
-        let newCamera: MapViewCamera = .trackUserLocation()
+    @Test("Gesture feedback preserves the current binding animation preference", arguments: [false, true])
+    func preserveCameraAnimationPreference(animated: Bool) throws {
+        // Capture feedback before the current binding preference changes.
+        let camera = BindingSpy(MapViewCamera.default(animated: !animated))
+        mapCoordinator.parent = .arrange(camera: camera.binding)
+        var onChange: (@MainActor (MapViewCamera) -> Void)?
+        given(cameraCoordinator).applyCameraChangeFromMapUpdate(.any, reason: .any, onChange: .any)
+            .willProduce { _, _, callback in onChange = callback }
+        mapCoordinator.applyCameraChangeFromMapUpdate(map, reason: .gesturePan)
 
-        given(maplibreMapView)
-            .setZoomLevel(.any, animated: .any)
-            .willReturn()
+        // Update the preference before the callback writes the binding.
+        camera.value.animated = animated
+        let reportChange = try #require(onChange)
+        reportChange(.center(.init(latitude: 12, longitude: 23), zoom: 14, reason: .gesturePan))
 
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: newCamera, animated: false
-            )
-        }
-
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.follow))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setCenter(
-                .any,
-                zoomLevel: .any,
-                direction: .any,
-                animated: .any
-            )
-            .called(0)
-
-        // Due to the .frame == .zero workaround, min/max pitch setting is called twice, once to set the
-        // pitch, and then once to set the actual range.
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(2)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(60))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .zoomLevel(newValue: .value(10))
-            .setCalled(1)
+        #expect(camera.writes == [.center(.init(latitude: 12, longitude: 23), zoom: 14,
+                                          reason: .gesturePan, animated: animated)])
     }
 
-    @MainActor func testUserTrackingWithCourseCameraUpdate() async throws {
-        let newCamera: MapViewCamera = .trackUserLocationWithCourse()
+    @Test("Region changes forward the map and reason to the camera coordinator")
+    func forwardRegionChange() {
+        // Report a region change caused by a pan gesture.
+        mapCoordinator.handleRegionChange(map, reason: .gesturePan)
 
-        given(maplibreMapView)
-            .setZoomLevel(.any, animated: .any)
-            .willReturn()
-
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: newCamera, animated: false
-            )
-        }
-
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.followWithCourse))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setCenter(
-                .any,
-                zoomLevel: .any,
-                direction: .any,
-                animated: .any
-            )
-            .called(0)
-
-        // Due to the .frame == .zero workaround, min/max pitch setting is called twice, once to set the
-        // pitch, and then once to set the actual range.
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(2)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(60))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .zoomLevel(newValue: .value(10))
-            .setCalled(1)
+        // Verify the map and reason reach the camera coordinator.
+        verify(cameraCoordinator).applyCameraChangeFromMapUpdate(
+            .matching { $0 === map }, reason: .value(.gesturePan), onChange: .any
+        ).called(1)
     }
 
-    @MainActor func testUserTrackingWithHeadingUpdate() async throws {
-        let newCamera: MapViewCamera = .trackUserLocationWithHeading()
+    @Test("In-progress region changes forward the map and reason to the camera coordinator")
+    func forwardRegionChanging() {
+        // Report a pan while the map is still moving.
+        mapCoordinator.handleRegionChanging(map, reason: .gesturePan)
 
-        given(maplibreMapView)
-            .setZoomLevel(.any, animated: .any)
-            .willReturn()
-
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: newCamera, animated: false
-            )
-        }
-
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.followWithHeading))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .setCenter(
-                .any,
-                zoomLevel: .any,
-                direction: .any,
-                animated: .any
-            )
-            .called(0)
-
-        // Due to the .frame == .zero workaround, min/max pitch setting is called twice, once to set the
-        // pitch, and then once to set the actual range.
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(2)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(60))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .zoomLevel(newValue: .value(10))
-            .setCalled(1)
+        // Verify feedback does not wait for the final region callback.
+        verify(cameraCoordinator).applyCameraChangeFromMapUpdate(
+            .matching { $0 === map }, reason: .value(.gesturePan), onChange: .any
+        ).called(1)
     }
 
-    @MainActor func testShowcaseCameraUpdate() async throws {
-        let coordinates = [
-            CLLocationCoordinate2D(latitude: 45.0, longitude: -127.0),
-            CLLocationCoordinate2D(latitude: 45.2, longitude: -127.3),
-        ]
-        let shapeCollection = MLNShapeCollection(shapes: [MLNPolylineFeature(coordinates: coordinates)])
-        let contentInset = UIEdgeInsets(top: 11, left: 22, bottom: 33, right: 44)
-        let newCamera: MapViewCamera = .showcase(shapeCollection: shapeCollection, edgePadding: contentInset)
-        let fittedCamera = MLNMapCamera()
+    @Test("Resize forwards the current binding and style-dependent animation", arguments: [false, true])
+    func forwardResize(hasStyle: Bool) {
+        // Prepare the map style state and initial camera binding.
+        let style = hasStyle ? MLNStyle() : nil
+        given(map).style.willReturn(style)
+        let camera = BindingSpy(MapViewCamera.default())
+        mapCoordinator.parent = .arrange(camera: camera.binding)
 
-        given(maplibreMapView)
-            .cameraThatFitsShape(
-                .any,
-                direction: .any,
-                edgePadding: .any
-            )
-            .willReturn(fittedCamera)
+        // Change the bound camera before the resize event.
+        camera.value = .boundingBox(.arrange())
 
-        given(maplibreMapView)
-            .setCamera(.any, animated: .any)
-            .willReturn()
+        // Report the map resize.
+        mapCoordinator.handleMapResize(map)
 
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: newCamera, animated: false
-            )
-        }
-
-        verify(maplibreMapView)
-            .userTrackingMode(newValue: .value(.none))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .minimumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .maximumPitch(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .direction(newValue: .value(0))
-            .setCalled(1)
-
-        verify(maplibreMapView)
-            .cameraThatFitsShape(
-                .any,
-                direction: .value(0),
-                edgePadding: .value(contentInset)
-            )
-            .called(1)
-
-        verify(maplibreMapView)
-            .setCamera(.any, animated: .value(false))
-            .called(1)
-
-        verify(maplibreMapView)
-            .setVisibleCoordinateBounds(
-                .any,
-                edgePadding: .any,
-                animated: .any,
-                completionHandler: .any
-            )
-            .called(0)
-    }
-
-    @MainActor func testShowcaseUnchangedCameraSkipsSecondUpdate() async throws {
-        let coordinates = [
-            CLLocationCoordinate2D(latitude: 45.0, longitude: -127.0),
-            CLLocationCoordinate2D(latitude: 45.2, longitude: -127.3),
-        ]
-        let shapeCollection = MLNShapeCollection(shapes: [MLNPolylineFeature(coordinates: coordinates)])
-        let camera: MapViewCamera = .showcase(shapeCollection: shapeCollection)
-        let fittedCamera = MLNMapCamera()
-
-        given(maplibreMapView)
-            .cameraThatFitsShape(
-                .any,
-                direction: .any,
-                edgePadding: .any
-            )
-            .willReturn(fittedCamera)
-
-        given(maplibreMapView)
-            .setCamera(.any, animated: .any)
-            .willReturn()
-
-        try await simulateCameraUpdateAndWait {
-            self.coordinator.applyCameraChangeFromStateUpdate(
-                self.maplibreMapView, camera: camera, animated: false
-            )
-        }
-
-        coordinator.applyCameraChangeFromStateUpdate(
-            maplibreMapView, camera: camera, animated: false
-        )
-
-        verify(maplibreMapView)
-            .cameraThatFitsShape(.any, direction: .any, edgePadding: .any)
-            .called(1)
-
-        verify(maplibreMapView)
-            .setCamera(.any, animated: .any)
-            .called(1)
-    }
-
-    @MainActor
-    private func simulateCameraUpdateAndWait(action: @escaping () -> Void) async throws {
-        // Stage 1: Execute camera action and wait for continuation wiring.
-        action()
-
-        let pollIntervalNs = 100 * NSEC_PER_MSEC
-        let continuationTimeoutNs = 500 * NSEC_PER_MSEC
-        var waitedNs: UInt64 = 0
-
-        while coordinator.cameraUpdateContinuation == nil && waitedNs < continuationTimeoutNs {
-            try await Task.sleep(nanoseconds: pollIntervalNs)
-            waitedNs += UInt64(pollIntervalNs)
-        }
-
-        guard let continuation = coordinator.cameraUpdateContinuation else {
-            XCTFail("Stage 1 timeout: cameraUpdateContinuation was never set")
-            return
-        }
-
-        // Stage 2: Resume continuation, as mapViewDidBecomeIdle does, and verify cameraUpdateTask completes.
-        continuation.resume(returning: ())
-        coordinator.cameraUpdateContinuation = nil
-
-        let taskCompletionExpectation = XCTestExpectation(
-            description: "Stage 2: cameraUpdateTask completes after continuation resume"
-        )
-
-        Task { @MainActor in
-            _ = await coordinator.cameraUpdateTask?.value
-            taskCompletionExpectation.fulfill()
-        }
-
-        await fulfillment(of: [taskCompletionExpectation], timeout: 1.0)
+        // Verify the current camera and animation flag reach the camera coordinator.
+        verify(cameraCoordinator).refitAfterResize(
+            .matching { $0 === map }, camera: .value(camera.value), disabled: .value(false),
+            animated: .value(style != nil)
+        ).called(1)
     }
 }

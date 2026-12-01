@@ -35,28 +35,24 @@ MLNMapViewDelegate {
 
     // Storage of variables as they were previously; these are snapshot
     // every update cycle so we can avoid unnecessary updates
-    private var snapshotCamera: MapViewCamera?
     private var snapshotStyleSource: MapStyleSource?
     private let styleLayers: StyleLayerCoordinating
 
-    /// An asyncronous task that applies the camera update and awaits the map to reach idle state.
-    var cameraUpdateTask: Task<Void, Never>?
-
-    /// This continuation is closed with the MapView becomes idle at the end of a camera update.
-    /// A canceled camera update (think a gesture midway through another camera update)
-    /// should cancel and reset this.
-    var cameraUpdateContinuation: CheckedContinuation<Void, Never>?
+    private let cameraCoordinator: any CameraCoordinating
 
     var onStyleLoaded: ((MLNStyle) -> Void)?
     var onUserTrackingModeChange: ((MLNUserTrackingMode, Bool) -> Void)?
     var onMapIdle: ((MapViewProxy) -> Void)?
     var onMapDidFinishRendering: ((MapViewProxy, Bool) -> Void)?
     var onMapTileError: (() -> Void)?
+    var onMapTileEvent: (@MainActor (MapTileEvent) -> Void)?
     var onGesture: (MLNMapView, UIGestureRecognizer) -> Void
     var onViewProxyChanged: (MapViewProxy) -> Void
     var proxyUpdateMode: ProxyUpdateMode
     var managedGestureRecognizers: [UIGestureRecognizer] = []
     var isUsingDefaultLocationManager = true
+    private var lastUserLocationVisibility: Bool?
+    private var isUpdatingUserLocationVisibility = false
 
     /// Debounces rapid-fire tile error callbacks so the consumer receives one
     /// notification per burst rather than one per individual failing tile.
@@ -67,8 +63,10 @@ MLNMapViewDelegate {
         onGesture: @escaping (MLNMapView, UIGestureRecognizer) -> Void,
         onViewProxyChanged: @escaping (MapViewProxy) -> Void,
         proxyUpdateMode: ProxyUpdateMode,
-        styleLayers: StyleLayerCoordinating = StyleLayerCoordinator()
+        styleLayers: StyleLayerCoordinating = StyleLayerCoordinator(),
+        cameraCoordinator: any CameraCoordinating = CameraCoordinator()
     ) {
+        self.cameraCoordinator = cameraCoordinator
         self.parent = parent
         self.styleLayers = styleLayers
         self.onGesture = onGesture
@@ -121,270 +119,55 @@ MLNMapViewDelegate {
         styleLayers.update(parent.userLayers, in: mapView.style)
     }
 
+    func updateUserLocationVisibility(_ isVisible: Bool?, on mapView: MLNMapView) {
+        let isTracking = parent.cameraDisabled ? mapView.userTrackingMode != .none : parent.camera.state
+            .isTrackingUserLocation
+        // Use the incoming camera so a single update can end tracking and hide the annotation.
+        let visibility = isTracking && isVisible == false ? nil : isVisible
+        defer { lastUserLocationVisibility = visibility }
+        guard let visibility, visibility != lastUserLocationVisibility else { return }
+
+        // Hiding can synchronously emit a tracking callback during a representable update.
+        isUpdatingUserLocationVisibility = true
+        defer { isUpdatingUserLocationVisibility = false }
+        mapView.showsUserLocation = visibility
+    }
+
     // MARK: - Camera
 
-    /// Apply a camera change based on the current @State of the camera.
-    ///
-    /// - Parameters:
-    ///   - mapView: The MapView that the state is being updated for.
-    ///   - camera: The new camera state
-    ///   - animated: Whether the camera change should be animated. Defaults to `true`.
-    @MainActor func applyCameraChangeFromStateUpdate(
+    func applyCameraChangeFromStateUpdate(
         _ mapView: MLNMapViewRepresentable,
         camera: MapViewCamera,
         animated: Bool = true,
         reframing: Bool = false
     ) {
-        // A content inset change interrupts any camera animation, so finish it within the new inset.
-        // MapLibre reframes a camera that's already tracking.
-        let isReframing = reframing
-            && !(camera.state.isTrackingUserLocation && mapView.userTrackingMode != .none)
-        guard camera != snapshotCamera || isReframing else {
-            // No action - camera has not changed.
-            return
-        }
+        cameraCoordinator.applyCameraChangeFromStateUpdate(
+            mapView, camera: camera, animated: animated, reframing: reframing
+        )
+    }
 
-        snapshotCamera = camera
+    func refitAfterResize() {
+        guard let mapView else { return }
+        handleMapResize(mapView)
+    }
 
-        // Cancel any existing camera update completion task.
-        cameraUpdateTask?.cancel()
+    func handleMapResize(_ mapView: MLNMapViewRepresentable) {
+        cameraCoordinator.refitAfterResize(
+            mapView, camera: parent.camera, disabled: parent.cameraDisabled, animated: mapView.style != nil
+        )
+    }
 
-        cameraUpdateTask = Task { @MainActor in
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume()
-                    return
-                }
-
-                // Clean up the continuation if it was already set.
-                cameraUpdateContinuation?.resume()
-                cameraUpdateContinuation = nil
-
-                // Store the continuation to be resumed in mapViewDidBecomeIdle
-                cameraUpdateContinuation = continuation
-
-                // Apply the camera settings based on camera.state
-                switch camera.state {
-                case let .centered(
-                    onCoordinate: coordinate,
-                    zoom: zoom,
-                    pitch: pitch,
-                    pitchRange: pitchRange,
-                    direction: direction
-                ):
-                    mapView.userTrackingMode = .none
-
-                    if mapView.frame.size == .zero {
-                        // On init, the mapView's frame is not set up yet, so manipulation via camera is broken,
-                        // so let's do something else instead.
-                        mapView.setCenter(coordinate,
-                                          zoomLevel: zoom,
-                                          direction: direction,
-                                          animated: animated)
-
-                        // this is a workaround for no camera - minimum and maximum will be reset below, but this
-                        // adjusts it.
-                        mapView.minimumPitch = pitch
-                        mapView.maximumPitch = pitch
-
-                        // Keep the configured pitch range after the initialization workaround.
-                        mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                        mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                    } else {
-                        // Apply pitch bounds before setting camera pitch so transitions from fixed-pitch
-                        // tracking modes can animate to a lower pitch without being clamped.
-                        mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                        mapView.maximumPitch = pitchRange.rangeValue.upperBound
-
-                        let camera = mapView.camera
-                        camera.centerCoordinate = coordinate
-                        camera.heading = direction
-                        camera.pitch = pitch
-
-                        let altitude = MLNAltitudeForZoomLevel(zoom, pitch, coordinate.latitude, mapView.frame.size)
-                        camera.altitude = altitude
-                        mapView.setCamera(camera, animated: animated)
-                    }
-                case let .trackingUserLocation(zoom: zoom, pitch: pitch, pitchRange: pitchRange, direction: direction):
-                    if mapView.frame.size == .zero {
-                        // On init, the mapView's frame is not set up yet, so manipulation via camera is broken,
-                        // so let's do something else instead.
-                        // Needs to be non-animated or else it messes up following
-
-                        mapView.userTrackingMode = .follow
-
-                        mapView.zoomLevel = zoom
-                        mapView.direction = direction
-
-                        mapView.minimumPitch = pitch
-                        mapView.maximumPitch = pitch
-                        mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                        mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                    } else {
-                        mapView.setUserTrackingMode(.follow, animated: animated) {
-                            guard mapView.userTrackingMode == .follow else {
-                                // Exit early if the user tracking mode is no longer set to follow
-                                return
-                            }
-
-                            mapView.zoomLevel = zoom
-                            mapView.direction = direction
-
-                            mapView.minimumPitch = pitch
-                            mapView.maximumPitch = pitch
-                            mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                            mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                        }
-                    }
-                case let .trackingUserLocationWithHeading(zoom: zoom, pitch: pitch, pitchRange: pitchRange):
-                    if mapView.frame.size == .zero {
-                        // On init, the mapView's frame is not set up yet, so manipulation via camera is broken,
-                        // so let's do something else instead.
-                        // Needs to be non-animated or else it messes up following
-
-                        mapView.userTrackingMode = .followWithHeading
-
-                        mapView.zoomLevel = zoom
-
-                        mapView.minimumPitch = pitch
-                        mapView.maximumPitch = pitch
-                        mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                        mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                    } else {
-                        mapView.setUserTrackingMode(.followWithHeading, animated: animated) {
-                            guard mapView.userTrackingMode == .followWithHeading else {
-                                // Exit early if the user tracking mode is no longer set to followWithHeading
-                                return
-                            }
-
-                            mapView.zoomLevel = zoom
-
-                            mapView.minimumPitch = pitch
-                            mapView.maximumPitch = pitch
-                            mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                            mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                        }
-                    }
-                case let .trackingUserLocationWithCourse(zoom: zoom, pitch: pitch, pitchRange: pitchRange):
-                    if mapView.frame.size == .zero {
-                        mapView.userTrackingMode = .followWithCourse
-                        // On init, the mapView's frame is not set up yet, so manipulation via camera is broken,
-                        // so let's do something else instead.
-                        // Needs to be non-animated or else it messes up following
-
-                        mapView.zoomLevel = zoom
-
-                        mapView.minimumPitch = pitch
-                        mapView.maximumPitch = pitch
-                        mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                        mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                    } else {
-                        mapView.setUserTrackingMode(.followWithCourse, animated: animated) {
-                            guard mapView.userTrackingMode == .followWithCourse else {
-                                // Exit early if the user tracking mode is no longer set to followWithCourse
-                                return
-                            }
-
-                            mapView.zoomLevel = zoom
-
-                            mapView.minimumPitch = pitch
-                            mapView.maximumPitch = pitch
-                            mapView.minimumPitch = pitchRange.rangeValue.lowerBound
-                            mapView.maximumPitch = pitchRange.rangeValue.upperBound
-                        }
-                    }
-                case let .rect(boundingBox, padding):
-                    mapView.minimumPitch = 0
-                    mapView.maximumPitch = 0
-                    mapView.direction = 0
-
-                    mapView.setVisibleCoordinateBounds(boundingBox,
-                                                       edgePadding: padding,
-                                                       animated: animated,
-                                                       completionHandler: nil)
-                case let .showcase(shapeCollection, padding):
-                    mapView.userTrackingMode = .none
-                    mapView.minimumPitch = 0
-                    mapView.maximumPitch = 0
-                    mapView.direction = 0
-
-                    let camera = mapView.cameraThatFitsShape(
-                        shapeCollection,
-                        direction: 0,
-                        edgePadding: padding
-                    )
-                    mapView.setCamera(camera, animated: animated)
-                }
-            }
+    func applyCameraChangeFromMapUpdate(_ mapView: MLNMapViewRepresentable, reason: CameraChangeReason) {
+        cameraCoordinator.applyCameraChangeFromMapUpdate(mapView, reason: reason) { [weak self] camera in
+            guard let self else { return }
+            var camera = camera
+            camera.animated = parent.camera.animated
+            parent.camera = camera
         }
     }
 
-    /// Fits a bounding box or showcase camera to the map's new size.
-    @MainActor func refitAfterResize() {
-        guard !parent.cameraDisabled, let mapView, mapView.frame.size != .zero,
-              let camera = snapshotCamera, camera == parent.camera
-        else {
-            return
-        }
-        switch camera.state {
-        case .rect, .showcase:
-            applyCameraChangeFromStateUpdate(mapView, camera: camera, animated: mapView.style != nil, reframing: true)
-        case .centered, .trackingUserLocation, .trackingUserLocationWithHeading, .trackingUserLocationWithCourse:
-            break
-        }
-    }
-
-    /// Apply a gesture based camera change. This behavior will only be triggered on the first gesture and will
-    /// only be completed when the mapView becomes idle.
-    ///
-    /// - Parameters:
-    ///   - mapView: The MapView that is being manipulated by a gesture.
-    ///   - reason: The reason for the camera change.
-    @MainActor func applyCameraChangeFromGesture(_ mapView: MLNMapViewRepresentable, reason: CameraChangeReason) {
-        guard cameraUpdateTask == nil else {
-            // Gestures emit many updates, so we only want to launch the first one and rely on idle to close the event.
-            return
-        }
-
-        cameraUpdateTask = Task { @MainActor in
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume()
-                    return
-                }
-
-                // Store the continuation to be resumed in mapViewDidBecomeIdle
-                cameraUpdateContinuation = continuation
-
-                let pitchRange: CameraPitchRange = if mapView.minimumPitch == 0 && mapView.maximumPitch > 59.9 {
-                    .free
-                } else if mapView.minimumPitch == mapView.maximumPitch {
-                    .fixed(mapView.minimumPitch)
-                } else {
-                    .freeWithinRange(minimum: mapView.minimumPitch, maximum: mapView.maximumPitch)
-                }
-
-                parent.camera = .center(
-                    mapView.centerCoordinate,
-                    zoom: mapView.zoomLevel,
-                    pitch: mapView.camera.pitch,
-                    pitchRange: pitchRange,
-                    direction: mapView.direction,
-                    reason: reason
-                )
-            }
-        }
-    }
-
-    /// Cancels the pending camera update and resumes its continuation.
-    ///
-    /// Call this when SwiftUI removes the map view. Until the map becomes idle, the pending task holds
-    /// the map view and the coordinator.
-    @MainActor func cancelCameraUpdate() {
-        cameraUpdateTask?.cancel()
-        cameraUpdateTask = nil
-        cameraUpdateContinuation?.resume()
-        cameraUpdateContinuation = nil
+    func mapWasRemoved() {
+        cameraCoordinator.mapWasRemoved()
     }
 
     // MARK: - MLNMapViewDelegate
@@ -402,14 +185,9 @@ MLNMapViewDelegate {
 
     /// Called by MapLibre for every tile lifecycle event.
     ///
-    /// Only ``MLNTileOperation/error`` is acted on, it indicates a tile
-    /// request failed, typically due to no internet or a poor connection.
+    /// Delivers every event on the main actor, then debounces error notifications to 300ms.
     ///
-    /// The callback is debounced to 300ms, a burst of simultaneously
-    /// failing tiles within the window produces a single notification
-    /// rather than many.
-    ///
-    /// MapLibre calls this off the main thread.
+    /// MapLibre does not guarantee thread safety for this delegate callback.
     public nonisolated func mapView(
         _: MLNMapView,
         tileDidTriggerAction operation: MLNTileOperation,
@@ -418,10 +196,12 @@ MLNMapViewDelegate {
         z _: Int,
         wrap _: Int,
         overscaledZ _: Int,
-        sourceID _: String
+        sourceID: String
     ) {
-        guard operation == .error else { return }
+        let event = MapTileEvent(operation: operation, sourceID: sourceID)
         Task { @MainActor in
+            self.onMapTileEvent?(event)
+            guard operation == .error else { return }
             self.debounceTileError()
         }
     }
@@ -440,9 +220,11 @@ MLNMapViewDelegate {
     public func mapView(
         _ mapView: MLNMapView, regionDidChangeWith reason: MLNCameraChangeReason, animated _: Bool
     ) {
-        // TODO: We could put this in regionIsChangingWith if we calculate significant change/debounce.
-        // regionIsChangingWith is not called for the final update, so we need to call updateViewProxy
-        // in both modes here.
+        handleRegionChange(mapView, reason: reason)
+    }
+
+    func handleRegionChange(_ mapView: MLNMapViewRepresentable, reason: MLNCameraChangeReason) {
+        // The in-progress callback does not include the final camera update.
         updateViewProxy(mapView: mapView, reason: reason)
 
         guard let changeReason = CameraChangeReason(reason) else {
@@ -450,21 +232,16 @@ MLNMapViewDelegate {
             return
         }
 
-        switch changeReason {
-        case .gesturePan, .gesturePinch, .gestureRotate,
-             .gestureZoomIn, .gestureZoomOut, .gestureOneFingerZoom,
-             .gestureTilt:
-            applyCameraChangeFromGesture(mapView, reason: changeReason)
-        default:
-            break
-        }
+        applyCameraChangeFromMapUpdate(mapView, reason: changeReason)
     }
 
     @MainActor
     public func mapViewDidBecomeIdle(_ mapView: MLNMapView) {
-        cameraUpdateContinuation?.resume()
-        cameraUpdateContinuation = nil
-        cameraUpdateTask = nil
+        handleMapIdle(mapView)
+    }
+
+    func handleMapIdle(_ mapView: MLNMapViewRepresentable) {
+        cameraCoordinator.mapHasIdled()
 
         let viewProxy = MapViewProxy(
             mapView: mapView,
@@ -493,19 +270,31 @@ MLNMapViewDelegate {
 
     @MainActor
     public func mapView(_ mapView: MLNMapView, regionIsChangingWith reason: MLNCameraChangeReason) {
+        handleRegionChanging(mapView, reason: reason)
+    }
+
+    func handleRegionChanging(_ mapView: MLNMapViewRepresentable, reason: MLNCameraChangeReason) {
         if proxyUpdateMode == .realtime {
             updateViewProxy(mapView: mapView, reason: reason)
         }
+        guard let changeReason = CameraChangeReason(reason) else { return }
+        applyCameraChangeFromMapUpdate(mapView, reason: changeReason)
     }
 
     @MainActor
     public func mapView(_: MLNMapView, didChange mode: MLNUserTrackingMode, animated: Bool) {
-        onUserTrackingModeChange?(mode, animated)
+        if isUpdatingUserLocationVisibility {
+            Task { @MainActor [weak self] in
+                self?.onUserTrackingModeChange?(mode, animated)
+            }
+        } else {
+            onUserTrackingModeChange?(mode, animated)
+        }
     }
 
     // MARK: MapViewProxy
 
-    @MainActor private func updateViewProxy(mapView: MLNMapView, reason: MLNCameraChangeReason) {
+    @MainActor private func updateViewProxy(mapView: MLNMapViewRepresentable, reason: MLNCameraChangeReason) {
         // Calculate the Raw "ViewProxy"
         let calculatedViewProxy = MapViewProxy(
             mapView: mapView,
