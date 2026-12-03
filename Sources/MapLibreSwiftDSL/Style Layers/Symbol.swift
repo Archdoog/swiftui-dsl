@@ -54,6 +54,37 @@ public struct SymbolStyleLayer: SourceBoundVectorStyleLayerDefinition {
         self.source = .mglSource(source)
     }
 
+    /// Captures the layer properties for selective replacement.
+    /// - Returns: A capture that retains the native layer when its properties match.
+    public func captureStyleContent() -> StyleContentCapture<MLNStyleLayer> {
+        captureLayer(properties: [
+            iconRotation,
+            iconColor,
+            iconAllowsOverlap,
+            iconOffset,
+            iconAnchor,
+            textColor,
+            textFontSize,
+            text,
+            textFontNames,
+            textAnchor,
+            textOffset,
+            maximumTextWidth,
+            textAllowsOverlap,
+            textHaloColor,
+            textHaloWidth,
+            textHaloBlur,
+            textRadialOffset,
+            textJustification,
+            textVariableAnchor,
+            symbolPlacement,
+            symbolSpacing,
+            iconImageName,
+            iconImages,
+            predicate,
+        ])
+    }
+
     public func makeStyleLayer(style: MLNStyle) -> StyleLayer {
         let styleSource = addSource(to: style)
 

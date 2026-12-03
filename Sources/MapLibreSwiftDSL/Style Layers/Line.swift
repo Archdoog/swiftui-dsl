@@ -121,6 +121,22 @@ public struct LineStyleLayer: SourceBoundVectorStyleLayerDefinition {
         return copy
     }
 
+    /// Captures the layer properties for selective replacement.
+    /// - Returns: A capture that retains the native layer when its properties match.
+    public func captureStyleContent() -> StyleContentCapture<MLNStyleLayer> {
+        captureLayer(properties: [
+            lineColor,
+            lineOpacity,
+            lineCap,
+            lineJoin,
+            lineDashPattern,
+            lineWidth,
+            lineBlur,
+            lineGradient,
+            predicate,
+        ])
+    }
+
     public func makeStyleLayer(style: MLNStyle) -> StyleLayer {
         let styleSource = addSource(to: style)
 

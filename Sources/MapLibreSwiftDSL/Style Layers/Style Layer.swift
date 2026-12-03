@@ -35,7 +35,10 @@ public enum LayerInsertionPosition: Equatable {
 ///
 /// We need to hold on to this so that the coordinator can add the source to the style if necessary.
 public enum StyleLayerSource {
+    /// A managed declaration whose identifier must not conflict with a caller-owned source.
     case source(Source)
+    /// A caller-owned source that the map can add, but cannot update or remove.
+    /// Supply a fresh native source after each style reload.
     case mglSource(MLNSource)
 }
 
@@ -53,7 +56,7 @@ public extension StyleLayerSource {
 /// If you think this looks very similar to ``MLNStyleLayer``, you're spot on. While the final result objects
 /// built here eventually are such, introducing a separate protocol helps keep things Swifty (in particular,
 /// it removes the requirement to use classes; idiomatic DSL builders use structs).
-public protocol StyleLayerDefinition {
+public protocol StyleLayerDefinition: StyleContentDefinition where Native == MLNStyleLayer {
     /// A string that uniquely identifies the style layer in the style to which it is added.
     var identifier: String { get }
 
@@ -120,6 +123,9 @@ public extension SourceBoundVectorStyleLayerDefinition {
 
 extension SourceBoundStyleLayerDefinition {
     func addSource(to style: MLNStyle) -> MLNSource {
+        if let existing = style.source(withIdentifier: source.identifier) {
+            return existing
+        }
         let tmpSource: MLNSource
 
         switch source {

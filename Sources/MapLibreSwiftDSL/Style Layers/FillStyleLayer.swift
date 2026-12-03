@@ -29,6 +29,12 @@ public struct FillStyleLayer: SourceBoundVectorStyleLayerDefinition {
         self.sourceLayerIdentifier = sourceLayerIdentifier
     }
 
+    /// Captures the layer properties for selective replacement.
+    /// - Returns: A capture that retains the native layer when its properties match.
+    public func captureStyleContent() -> StyleContentCapture<MLNStyleLayer> {
+        captureLayer(properties: [fillColor, fillOutlineColor, fillOpacity, predicate])
+    }
+
     public func makeStyleLayer(style: MLNStyle) -> StyleLayer {
         let styleSource = addSource(to: style)
 

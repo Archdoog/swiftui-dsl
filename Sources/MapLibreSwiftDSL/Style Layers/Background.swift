@@ -15,6 +15,12 @@ public struct BackgroundLayer: StyleLayer {
         self.identifier = identifier
     }
 
+    /// Captures the layer properties for selective replacement.
+    /// - Returns: A capture that retains the native layer when its properties match.
+    public func captureStyleContent() -> StyleContentCapture<MLNStyleLayer> {
+        captureLayer(properties: [backgroundColor, backgroundOpacity])
+    }
+
     public func makeMLNStyleLayer() -> MLNStyleLayer {
         let result = MLNBackgroundStyleLayer(identifier: identifier)
 

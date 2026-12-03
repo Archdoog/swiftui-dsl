@@ -2,7 +2,7 @@ import Foundation
 import MapLibre
 
 /// A description of a data source for layers in a MapLibre style.
-public protocol Source {
+public protocol Source: StyleContentDefinition where Native == MLNSource {
     /// A string that uniquely identifies the source in the style to which it is added.
     var identifier: String { get }
 
@@ -23,6 +23,7 @@ public struct ShapeSource: Source {
     public let identifier: String
     public let options: [MLNShapeSourceOption: Any]?
     let data: ShapeData
+    var comparisonSnapshot: Snapshot?
 
     public init(
         identifier: String,
